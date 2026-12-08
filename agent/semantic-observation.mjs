@@ -152,14 +152,20 @@ function inspect(root, { limit = 80, details = false, summaryOnly = false, wante
           }
           continue;
         }
+        if (!wantedText && text.length === 80 && truncated) continue;
         const parent = node.parentElement || node.getRootNode().host;
         if (!parent || parent.isContentEditable || parent.closest("script,style,noscript,textarea,select")) continue;
+        let value;
+        if (!wantedText) {
+          value = short(node.nodeValue);
+          // Duplicate text adds nothing to the summary, so it does not need a layout check.
+          if (!value || seenText.has(value)) continue;
+        }
         const range = doc.createRange();
         range.selectNodeContents(node);
         if (!range.getClientRects().length || !visible(parent)) continue;
-        const value = short(node.nodeValue);
         if (wantedText) {
-          if (value.includes(wantedText)) return true;
+          if (short(node.nodeValue).includes(wantedText)) return true;
           // Combine adjacent text in the same block for phrases split across inline elements.
           let block = parent;
           while (block.parentElement && doc.defaultView.getComputedStyle(block).display.startsWith("inline")) block = block.parentElement;
@@ -168,10 +174,11 @@ function inspect(root, { limit = 80, details = false, summaryOnly = false, wante
           if (runningText.includes(wantedText)) return true;
           runningText = runningText.slice(-wantedText.length);
           previousBlock = block;
-        } else if (value && !seenText.has(value)) {
+        } else if (text.length < 80) {
           seenText.add(value);
-          if (text.length < 80) text.push(value.slice(0, 180));
-          else truncated = true;
+          text.push(value.slice(0, 180));
+        } else {
+          truncated = true;
         }
       }
     }

@@ -222,8 +222,13 @@ for (const [name, disabled, started] of [
   ["waiting for the click target to become enabled", true, /element is not enabled/],
 ]) {
   test(`real stdin EOF stops a batch ${name}`, chromiumTest, async t => {
-    const { origin, hits, releaseGate, worker } = await setup(t), client = worker(true), id = randomUUID();
+    const { origin, hits, releaseGate, worker } = await setup(t), client = worker(true), peer = worker(true);
+    const id = randomUUID(), peerId = randomUUID();
     await opened(client, id);
+    await opened(peer, peerId);
+    await peer.call("run", peerId, { steps: [goto(`${origin}/gated-click`)] });
+    const healthy = peer.call("run", peerId, { steps: [waitFor("Gate opened"), sample] });
+    void healthy.catch(() => {});
     const url = `${origin}/gated-click${disabled ? "?disabled" : ""}`;
     const { snapshot } = await client.call("run", id, { steps: [goto(url), sample] });
     const submit = click(refOf(snapshot, "Gated submit"));
@@ -231,7 +236,7 @@ for (const [name, disabled, started] of [
     const runId = randomUUID();
     const reply = client.send("run", id, params, runId);
     void reply.catch(() => {});
-    await eventually(() => started.test(client.logs()));
+    await eventually(() => started.test(client.logs()) && /forFunction started/i.test(peer.logs()));
     const exited = client.exit();
     // Release the page even if a broken worker keeps running after the pipe closes.
     const closedBeforeGate = await Promise.race([exited.then(() => true), delay(2000, false, { ref: false })]);
@@ -241,6 +246,7 @@ for (const [name, disabled, started] of [
     assert.ok(closedBeforeGate, "The worker should exit with the browser still waiting on the gate");
     const interrupted = await reply;
     assert.equal(interrupted.error?.code, "run_outcome_unknown");
+    assert.ok((await healthy).snapshot.text.includes("Gate opened"));
     const replacement = worker();
     assert.deepEqual(await replacement.send("run", id, params, runId), interrupted);
     await replacement.call("open", id);
@@ -314,6 +320,47 @@ test("a killed worker leaves an uncertain run and its replacement never repeats 
   assert.equal(hits(), 1);
   assert.equal((await replacement.call("close", id)).ok, true);
   assert.equal((await replacement.call("delete", id)).ok, true);
+});
+
+test("a crashed Chromium releases its profile while the owner stream stays open", chromiumTest, async t => {
+  const { root, url, hits, worker } = await setup(t), owner = worker(), replacement = worker();
+  const id = randomUUID(), other = randomUUID();
+  await opened(owner, id);
+  await opened(owner, other);
+  const { snapshot } = await owner.call("run", id, { steps: [goto(url), waitFor("Nested submit"), sample] });
+  const input = refOf(snapshot, "Shadow field");
+  await owner.call("run", id, { steps: [fill(input, "saved before the crash")] });
+  await owner.call("close", id);
+  assert.equal((await owner.call("open", id)).ok, true);
+  const restored = (await owner.call("run", id, { steps: [goto(url), waitFor("Nested submit"), sample] })).snapshot;
+  const params = { steps: [click(refOf(restored, "Nested submit")), waitFor("This intentionally never appears")] };
+  const runId = randomUUID();
+  const inFlight = owner.send("run", id, params, runId);
+  void inFlight.catch(() => {});
+  await eventually(() => hits() === 1);
+  const db = new DatabaseSync(join(root, ".vela-headless.sqlite"), { readOnly: true });
+  let browser;
+  try { browser = db.prepare("SELECT browser FROM profiles WHERE id=?").get(id).browser; }
+  finally { db.close(); }
+  assert.ok(Number.isSafeInteger(browser) && browser > 0);
+  process.kill(browser, "SIGKILL");
+  const interrupted = await inFlight;
+  assert.equal(interrupted.error?.code, "run_outcome_unknown", JSON.stringify(interrupted));
+  assert.equal((await owner.call("run", other, { steps: [sample] })).status, "ok");
+  await eventually(async () => {
+    const receipt = await replacement.call("open", id);
+    if (receipt.ok) return true;
+    assert.equal(receipt.reason, "profile_busy");
+  }, 5000);
+  assert.deepEqual(await replacement.send("run", id, params, runId), interrupted);
+  const recovered = (await replacement.call("run", id, { steps: [goto(url), waitFor("Nested submit"), sample] })).snapshot;
+  assert.ok(recovered.text.includes("Profile has stored value"));
+  assert.notEqual(refOf(recovered, "Shadow field"), input);
+  assert.equal(hits(), 1);
+  assert.equal((await replacement.call("close", id)).ok, true);
+  assert.equal((await replacement.call("delete", id)).ok, true);
+  await assert.rejects(stat(join(root, id)), { code: "ENOENT" });
+  assert.equal((await owner.call("run", other, { steps: [sample] })).status, "ok");
 });
 
 test("create and delete finish a durable filesystem transition after restart", { timeout: 15000 }, async t => {

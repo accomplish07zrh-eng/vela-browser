@@ -17,6 +17,11 @@ function fail(code, message) {
   throw Object.assign(new Error(message), { code });
 }
 
+function uncertainRun(message) {
+  const recovery = "Actions already sent may have taken effect. Inspect the page before retrying with a new id.";
+  return Object.assign(new Error(`${message} ${recovery}`), { code: "run_outcome_unknown" });
+}
+
 export function protocolError(error) {
   return { code: typeof error?.code === "string" ? error.code : "operation_failed",
     message: String(error?.message ?? error).split(/\r?\n/, 1)[0].slice(0, 400) };
@@ -157,11 +162,15 @@ export class HeadlessWorker {
     validate(method, params);
     if (this.stopController.signal.aborted) fail("worker_closing", "Stream is closing");
     const id = params.profileId.toLowerCase();
-    const run = (this.lanes.get(id) || Promise.resolve()).then(async () => {
+    return this.inLane(id, async () => {
       if (this.stopController.signal.aborted) fail("worker_closing", "Stream is closing");
       const result = await this.perform(method, id, params, requestId);
       return { ok: true, profileId: params.profileId, ...result };
     });
+  }
+
+  inLane(id, operation) {
+    const run = (this.lanes.get(id) || Promise.resolve()).then(operation);
     const lane = run.catch(() => {});
     this.lanes.set(id, lane);
     void lane.then(() => { if (this.lanes.get(id) === lane) this.lanes.delete(id); });
@@ -263,7 +272,8 @@ export class HeadlessWorker {
       });
       const session = { context };
       this.sessions.set(id, session);
-      const cdp = await context.browser().newBrowserCDPSession();
+      const browser = context.browser();
+      const cdp = await browser.newBrowserCDPSession();
       try {
         const { processInfo } = await cdp.send("SystemInfo.getProcessInfo");
         const pid = processInfo.find(info => info.type === "browser")?.id;
@@ -279,6 +289,16 @@ export class HeadlessWorker {
       }
       const page = context.pages()[0] || await context.newPage();
       session.page = new HeadlessPage(page, new PageRefs(page, count => this.reserveRefs(count)));
+      if (!browser.isConnected()) fail("open_unconfirmed", "Chromium disconnected during launch");
+      browser.once("disconnected", () => {
+        if (this.stopController.signal.aborted) return;
+        // Let an active run record its reply before another stream can claim or delete this profile.
+        void this.inLane(id, async () => {
+          if (this.sessions.get(id) !== session) return;
+          const receipt = await this.closeProfile(id);
+          if (receipt.ok === false) fail(receipt.reason, "Chromium shutdown could not be confirmed");
+        }).catch(error => process.stderr.write(`${JSON.stringify({ profileId: id, error: protocolError(error) })}\n`));
+      });
       return { status: "ok" };
     } catch (error) {
       if (context) await this.closeProfile(id);
@@ -295,8 +315,13 @@ export class HeadlessWorker {
   async closeProfile(id) {
     const session = this.sessions.get(id);
     if (session) {
-      await (session.interruptedClose ?? session.context.close());
-      if (session.context.browser()?.isConnected() || !await stopped(session.browserPid, session.browserKey)) {
+      const browser = session.context.browser();
+      try {
+        await (session.interruptedClose ?? session.context.close());
+      } catch (error) {
+        if (!session.browserPid || browser.isConnected()) throw error;
+      }
+      if (browser.isConnected() || !await stopped(session.browserPid, session.browserKey)) {
         return { ok: false, reason: "close_unconfirmed" };
       }
       this.release(id);
@@ -350,7 +375,9 @@ export class HeadlessWorker {
         signal.throwIfAborted();
         reply = { result };
       } catch (error) {
-        reply = { error: protocolError(signal.aborted ? signal.reason : error) };
+        if (signal.aborted) error = signal.reason;
+        else if (!session.context.browser().isConnected()) error = uncertainRun("Chromium closed before the run finished.");
+        reply = { error: protocolError(error) };
       } finally {
         signal.removeEventListener("abort", interrupt);
       }
@@ -362,8 +389,7 @@ export class HeadlessWorker {
 
   shutdown() {
     if (this.closing) return this.closing;
-    const message = "Stream closed before the run finished. Actions already sent may have taken effect. Inspect the page before retrying with a new id.";
-    this.stopController.abort(Object.assign(new Error(message), { code: "run_outcome_unknown" }));
+    this.stopController.abort(uncertainRun("Stream closed before the run finished."));
     this.closing = (async () => {
       await Promise.all([...this.lanes.values()]);
       try {
