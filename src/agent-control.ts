@@ -1154,7 +1154,7 @@ export class AgentControlSession {
     });
   }
 
-  private async createProfile(params: Record<string, unknown>): Promise<{ id: string; temporary: boolean }> {
+  private async createProfile(params: Record<string, unknown>): Promise<{ ok: true; profileId: string; id: string; temporary: boolean }> {
     const input = object(params.input ?? {});
     const temporary = params.temporary === true;
     if (!this.mayUseGroup(typeof input.group === "string" ? input.group : "")) {
@@ -1172,7 +1172,7 @@ export class AgentControlSession {
       id = profile.id;
     }
     if (temporary) this.deps.store.markAgentTemporary(id);
-    return { id, temporary };
+    return { ok: true, profileId: id, id, temporary };
   }
 
   private async openProfile(params: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -1231,7 +1231,7 @@ export class AgentControlSession {
     const launch = this.deps.store.getLaunch(profileId) as (ReturnType<ProfileStore["getLaunch"]> & FirefoxLaunch) | null;
     const firefox = isFirefoxEngine(launch) || opened.ws.startsWith("firefox://");
     return {
-      profileId,
+      ok: true, profileId,
       ...(launch?.engine === "webkit" || opened.ws.startsWith("webkit://") ? webkitPublicFields() : firefox
         ? firefoxPublicFields()
         : { ws: opened.ws, port: opened.port }),
@@ -1273,18 +1273,19 @@ export class AgentControlSession {
   }
 
   private async closeProfile(profileId: string, expectedEndpoint?: string, cleanup = false): Promise<{
+    ok: true;
     profileId: string;
     closed: true;
     sync?: "complete" | "pending" | "conflict";
     deleted: boolean;
-  } | { profileId: string; closed: false; retainedByTask: true }> {
+  } | { ok: false; profileId: string; closed: false; retainedByTask: true }> {
     return await this.deps.admission.run(
       { kind: "stop", profileIds: [profileId] },
       async () => {
         if (cleanup && this.deps.browserTasks?.keeps(profileId)) {
           this.openedByConnection.delete(profileId);
           this.openedEndpoints.delete(profileId);
-          return { profileId, closed: false as const, retainedByTask: true as const };
+          return { ok: false as const, profileId, closed: false as const, retainedByTask: true as const };
         }
         const expected = expectedEndpoint ?? this.openedEndpoints.get(profileId);
         if (expected && this.deps.store.getLaunch(profileId)?.ws !== expected) {
@@ -1311,7 +1312,7 @@ export class AgentControlSession {
           deleted = await this.deleteClosedProfile(profileId, true);
         }
         return {
-          profileId,
+          ok: true as const, profileId,
           closed: true as const,
           ...(sync ? { sync } : {}),
           deleted,
@@ -1320,42 +1321,51 @@ export class AgentControlSession {
     );
   }
 
-  private async deleteProfile(profileId: string): Promise<{ profileId: string; deleted: boolean }> {
+  private async deleteProfile(profileId: string): Promise<{ ok: true; profileId: string; deleted: boolean }> {
     return await this.deps.admission.run(
       { kind: "cleanup", profileIds: [profileId] },
       async () => {
         if (this.deps.store.getLaunch(profileId)) {
           throw agentError("profile_open", "close the profile before deleting it");
         }
-        return { profileId, deleted: await this.deleteClosedProfile(profileId) };
+        return { ok: true, profileId, deleted: await this.deleteClosedProfile(profileId) };
       },
     );
   }
 
   private async deleteClosedProfile(profileId: string, temporaryCleanup = false): Promise<boolean> {
-
-    if (this.deps.remote) {
-      const result = await this.deps.remote.deleteProfiles([profileId]);
-      if (result.locked.includes(profileId)) throw agentError("profile_open", "close the profile before deleting it");
-      const deleted = result.deleted > 0;
-      if (deleted) this.deps.store.clearAgentTemporary(profileId);
-      return deleted;
-    }
-    if (!this.deps.store.getProfile(profileId)) {
-      this.deps.store.clearAgentTemporary(profileId);
-      return false;
-    }
-    // The cache delete after a close runs on after stop() returns; the profile is closed, so wait for it.
-    await this.deps.launcher.cacheCleanupSettled(profileId);
-    if (this.deps.store.isDeletionProtected(profileId)) {
+    const { store, launcher, remote } = this.deps;
+    await launcher.cacheCleanupSettled(profileId);
+    if (store.isDeletionProtected(profileId)) {
       if (temporaryCleanup) return false;
       throw agentError("profile_protected", "Deletion protection is enabled for this profile");
     }
-    if (this.deps.launcher.profileDeletionBlocked(profileId)) {
+    if (launcher.profileDeletionBlocked(profileId)) {
       throw agentError("profile_open", "close the profile before deleting it");
     }
-    this.deps.launcher.removeUserDataDir(profileId);
-    return this.deps.store.deleteProfile(profileId);
+    let hubDeleted = false;
+    if (remote) {
+      const result = await remote.deleteProfiles([profileId]);
+      if (result.locked.includes(profileId)) throw agentError("profile_open", "close the profile before deleting it");
+      hubDeleted = result.deleted > 0;
+      if (!hubDeleted && (await remote.listProfiles()).some(profile => profile.id === profileId)) {
+        throw agentError("delete_unconfirmed", "The hub still has this profile");
+      }
+    }
+    const registered = !!store.getProfile(profileId);
+    const existed = registered || hubDeleted;
+    if (!existed && launcher.userDataDirExists(profileId)) {
+      throw agentError("delete_unconfirmed", "A data directory exists without a profile record");
+    }
+    // Remove the registry entry last so callers can retry incomplete filesystem cleanup.
+    try {
+      if (existed && !launcher.removeUserDataDir(profileId)) throw new Error("Browser data directory removal was refused");
+      const removed = store.deleteProfile(profileId);
+      if (registered && !removed) throw new Error("The profile registry entry could not be removed");
+    } catch (error) {
+      throw agentError("delete_unconfirmed", `Profile cleanup failed: ${error instanceof Error ? error.message : error}`);
+    }
+    return existed;
   }
 }
 

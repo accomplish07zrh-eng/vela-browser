@@ -128,7 +128,7 @@
     },
     {
       "name": "vela_profile_delete",
-      "description": "Delete a closed Vela Browser profile.",
+      "description": "Delete a closed Vela Browser profile and its local browser data. Returns ok and profileId after confirming the data directory is absent. The deleted flag says whether this call removed a profile.",
       "annotations": {
         "title": "Delete a Vela Browser profile",
         "readOnlyHint": false,
@@ -2385,7 +2385,7 @@
     },
     {
       "name": "browser_devtools_observe",
-      "description": "Read a compact view of visible controls, headings, dialogs and alerts in the selected frame. Controls include portable anchors for browser_devtools_action when a locator can be inferred. No form values are collected.",
+      "description": "Read visible controls, headings, dialogs and alerts. Compact mode includes open shadow roots and nested same-origin frames. The default mode returns portable anchors when a locator can be inferred. No form values are collected.",
       "annotations": {
         "title": "Browser observe",
         "readOnlyHint": true,
@@ -2419,13 +2419,139 @@
           },
           "compact": {
             "type": "boolean",
-            "description": "Return short, document-scoped control refs instead of portable anchors."
+            "description": "Return short @e refs tied to the current page snapshot. A new observation or page navigation expires them."
           },
           "profileId": {
             "type": "string",
             "description": "Optional. The open Vela Browser profile to act on; defaults to the selected one. Calls for different profiles run in parallel, each browser with its own pointer and keyboard."
           }
         },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "browser_devtools_round",
+      "description": "Run ordered goto, fill, click, waitFor and snapshot steps on one page. Use @e refs from its latest round snapshot or compact observation. Returns the before/after URL, focus and dialog changes, new visible text and controls, and an optional viewport JPEG up to 800 by 600 pixels. Native dialogs opened during the round are dismissed.",
+      "annotations": {
+        "title": "Browser round",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "pageId": {
+            "type": "string",
+            "description": "Stable page id from browser_devtools_pages. Required to choose a page when several are open."
+          },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 25,
+            "items": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "action": {
+                      "type": "string",
+                      "const": "goto"
+                    },
+                    "url": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "action",
+                    "url"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "action": {
+                      "type": "string",
+                      "const": "fill"
+                    },
+                    "ref": {
+                      "type": "string",
+                      "pattern": "^@e[1-9][0-9]*$"
+                    },
+                    "value": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "action",
+                    "ref",
+                    "value"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "action": {
+                      "type": "string",
+                      "const": "click"
+                    },
+                    "ref": {
+                      "type": "string",
+                      "pattern": "^@e[1-9][0-9]*$"
+                    }
+                  },
+                  "required": [
+                    "action",
+                    "ref"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "action": {
+                      "type": "string",
+                      "const": "waitFor"
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "action",
+                    "text"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "action": {
+                      "type": "string",
+                      "const": "snapshot"
+                    }
+                  },
+                  "required": [
+                    "action"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "screenshot": {
+            "type": "boolean"
+          },
+          "profileId": {
+            "type": "string",
+            "description": "Optional. The open Vela Browser profile to act on; defaults to the selected one. Calls for different profiles run in parallel, each browser with its own pointer and keyboard."
+          }
+        },
+        "required": [
+          "steps"
+        ],
         "additionalProperties": false
       }
     },
@@ -2543,7 +2669,7 @@
           },
           "ref": {
             "type": "string",
-            "description": "A short control ref from a compact browser_devtools_observe result."
+            "description": "A short @e ref from this page's latest round snapshot or compact observation."
           },
           "observe": {
             "type": "boolean",

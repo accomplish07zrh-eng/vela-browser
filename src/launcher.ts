@@ -16,6 +16,7 @@ import {
   copyFileSync,
   createReadStream,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
   rmSync,
@@ -4803,17 +4804,21 @@ export class Launcher {
     }
   }
 
+  userDataDirExists(profileId: string): boolean {
+    return !!lstatSync(this.userDataDir(profileId), { throwIfNoEntry: false });
+  }
+
   /**
    * Remove a profile's ENTIRE persistent user-data dir (session + cache).
    * Refuses any path outside the data root — same containment as clearCache — so
    * a crafted or legacy "../" id can never aim rmSync elsewhere. Returns false
-   * when refused (the caller can still drop the SQLite row, which is path-safe).
+   * when refused or if the directory still exists after removal.
    */
   removeUserDataDir(profileId: string): boolean {
     const dir = this.containedUserDataDir(profileId, "removeUserDataDir");
     if (!dir) return false;
     rmSync(dir, { recursive: true, force: true });
-    return true;
+    return !this.userDataDirExists(profileId);
   }
 
   async reconcileOrphan(

@@ -22,6 +22,7 @@ Each environment uses its persistent context, process, cookies, proxy, and nativ
 | `browser_devtools_form_workflow` | Inspect visible form controls and generate a script draft with explicit completion checks |
 | `browser_devtools_visual_match` | Locate a same-scale reference image in a visible viewport region |
 | `browser_devtools_dom_delta` | Preserve a DOM snapshot and page through additions, removals, changes, and sibling ordering |
+| `browser_devtools_round` | Run page steps in order and receive a before/after diff, a compact snapshot on request and an optional viewport JPEG |
 | `browser_devtools_action` | Act by role and name, label, text, test ID, selector or anchor, with optional event or state verification |
 | `browser_devtools_program` | Run a custom Playwright and JavaScript program with binary HTTP bodies, correlated traffic and logs, and the developer tools API |
 | `browser_devtools_storage` | The cookies the selected page or frame would send (other sites with `urls`, the whole profile with `allCookies`), its local/session storage, IndexedDB database names and Cache Storage keys |
@@ -68,7 +69,25 @@ Use `dom_delta` with `action: "take"` for a baseline, then take a second snapsho
 
 Use `browser_devtools_observe` for a short list of visible controls, headings, alerts and dialogs in one frame. Set `selector` to narrow the scope and `limit` to choose up to 40 controls. Each actionable control can include a portable `anchor` for `browser_devtools_action`. Resolution checks the element's identity again after rerendering. Duplicate targets need a narrower scope. Observations omit input values and hidden controls.
 
-For an interactive loop, set `compact: true` on the first observation and pass the selected control's `ref` to `browser_devtools_action`. Set `observe: true` on the action to get verification and the next compact observation in the same call. A ref is scoped to its browser session, page and frame for up to 60 seconds. Navigation invalidates the ref, including a reload at the same URL. An ambiguous reference asks the Agent to observe again.
+Set `compact: true` in `browser_devtools_observe` and pass an `@e` ref from the response to `browser_devtools_action`. With `observe: true`, the action also returns the next compact observation. Compact observation includes open shadow roots and nested same-origin frames. Each ref points to the original element. A new observation, page or frame navigation, or removal of that element expires the ref. Reloading the same URL counts as navigation.
+
+`browser_devtools_round` uses the same steps and diff as the standalone worker. Pass `profileId` and, when the profile has multiple tabs, `pageId`. Start with a `goto`, `waitFor` and `snapshot` to get refs in `snapshot.elements`. A compact `browser_devtools_observe` supplies refs in `controls` and shares the same page generation. Use the returned refs in a later round, for example
+
+```json
+{
+  "profileId": "my-profile",
+  "pageId": "id-from-browser_devtools_pages",
+  "steps": [
+    { "action": "fill", "ref": "@e101", "value": "Review copy" },
+    { "action": "click", "ref": "@e102" },
+    { "action": "waitFor", "text": "Draft saved" },
+    { "action": "snapshot" }
+  ],
+  "screenshot": true
+}
+```
+
+The result includes `ok`, `profileId`, `pageId`, `status` and `diff`. Changed URLs, focus and visible dialogs have `from` and `to` fields. `newText` and `newElements` describe additions. `dialogEvents` records native dialogs dismissed during the round. The optional JPEG appears in `structuredContent.screenshot` as `{mimeType,data}` and as an MCP image. It fits within 800 by 600 pixels and preserves the window's aspect ratio. `browser_batch` continues to accept arbitrary tool steps and return its last tool result.
 
 On the Windows fixture, Chromium, Firefox and WebKit all completed the same verified action in two tool calls. The standard observation and action sequence used three calls. Structured response data fell from roughly 1,774 bytes to 878 bytes per sequence.
 
@@ -115,6 +134,8 @@ The task creator keeps ownership when a delegate resumes a run. Use `operation: 
 In **Settings → AI → Agent credentials**, issue a credential and configure the MCP client's `VELA_AGENT_TOKEN` with the value shown. The desktop stores its SHA-256 digest and binds the MCP session to the enrolled name. Group rules continue to apply. Enable **Require credentials for every MCP Agent** when clients have been enrolled. This setting applies to the local MCP control connection. The separate AdsPower-compatible Local API keeps its own access controls.
 
 Rotate a credential to replace its token without changing task ownership. Revoking an entry immediately invalidates its control session and reserves the name, and its suspended tasks require a valid credential before resuming. An existing `agent-credentials.json` created with the earlier name-to-digest format is accepted. Use enrolled identities on both sides of a delegation between authenticated Agents.
+
+`vela_profile_create` returns `ok`, `profileId`, `id` and `temporary`. `id` and `profileId` identify the same desktop profile. `vela_browser_close` returns `ok`, `profileId` and `closed` after confirming teardown. `vela_profile_delete` confirms the browser data directory is absent before it returns `ok: true`. The first successful removal returns `deleted: true`, and a retry on an already absent profile returns `deleted: false`. A `delete_unconfirmed` error leaves the local profile record available for a retry when directory removal failed.
 
 In the local profile list, select profiles and choose **Protect from deletion** to retain them during cleanup. MCP profile deletion returns `profile_protected` when protection is enabled. The compatibility API includes those profile IDs in `protected`.
 
@@ -249,3 +270,17 @@ Unlike the developer tools, changing a profile's proxy needs the user's consent,
 The setting applies to every MCP client; the client's name, as it introduces itself, is shown on the card and kept in the profile's proxy history (`mcp:<name>`).
 
 After approval the change is the same as one made in the dashboard. The new proxy is checked first and nothing changes if the check fails (`switch_check_failed`). A closed profile uses the proxy from its next start (`"applied": "next_launch"`). An open browser saves its session, closes, and reopens on the new exit with its tabs, timezone and WebRTC address following the new exit (`"applied": "reopened"`); the MCP connection reattaches to it. If the reopened browser's exit turns out to be this computer's own address, it is closed (`exit_is_direct`). One profile can change at most once every 30 seconds (`rate_limited`). Other errors: `node_unavailable`, `pool_exhausted`, `profile_busy`, `teardown_unconfirmed`, `reopen_failed`.
+
+## Headless JSON Lines worker
+
+Run `node agent/headless-stdio.mjs` with Node.js 24, `playwright-core@1.58.2` and an installed Chromium executable. The standalone entry point loads `agent/headless-worker.mjs`, `agent/headless-page.mjs` and `agent/semantic-observation.mjs` from the same directory. Set `VELA_CHROMIUM_EXECUTABLE` to Chromium's executable path and `VELA_PROFILE_ROOT` to the private, writable local directory shared by the service instances. Chromium runs with its sandbox enabled.
+
+Use one duplex connection per systemd `Accept=yes` service instance under the dedicated non-root account. The instance uses the socket for stdin and stdout and the journal for stderr. EOF closes every context owned by that connection. Keep Chromium in the service cgroup for cleanup if the worker is killed. Apply the host's network policy to the service and its Chromium children.
+
+Send one `{id,method,params}` object per line. Every request takes a host-assigned UUID in `params.profileId`. Replies are `{id,result}` or `{id,error:{code,message}}`. `create` makes the persistent directory, and `open` gives the current connection exclusive ownership. `close` releases ownership. `handoff` closes Chromium and returns `status: "needs_handoff"` with `reason: "human_handoff"`. Call `close` or `handoff` before `delete`. A successful `delete` confirms the directory is absent and removes that profile's stored run receipts.
+
+`run` takes up to 25 `steps`. A `goto` step takes an HTTP(S) `url`. A `fill` step takes `ref` and `value`, a `click` step takes `ref`, and a `waitFor` step takes visible `text`. A `snapshot` step returns visible text and controls with `@e` refs for later steps or requests. A new snapshot or navigation expires the previous refs. `diff` includes changed URLs, focus and dialogs as `{from,to}` pairs, plus any new text, controls or native dialog events. Native dialogs are dismissed. Set `screenshot: true` to include a base64 JPEG of the 800 × 600 viewport.
+
+Use a fresh request `id` for each logical `run`, including after reconnecting. Retries with the same `profileId`, `id` and input replay the recorded reply. The refs in a replayed snapshot still obey the original snapshot's lifetime. `run_outcome_unknown` means the worker stopped before recording the outcome. Inspect the page before issuing a new action.
+
+Run `node --test agent/headless.test.mjs` with `VELA_CHROMIUM_EXECUTABLE` set. The fixtures listen on loopback and create temporary storage, so run this test outside the production network deny rules.

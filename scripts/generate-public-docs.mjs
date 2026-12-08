@@ -13,7 +13,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -28,7 +28,7 @@ export const CATALOG_DIR = "mcp-tools";
 export const CURRENT_CATALOG_PATH = `${CATALOG_DIR}/current-source.json`;
 const CATALOG_SCHEMA_VERSION = 1;
 const MANIFEST_SCHEMA_VERSION = 1;
-const TAG_AGENT_FILES = ["mcp-host.mjs", "playwright-proxy.mjs", "runtime-client.mjs", "humanize.mjs", "devtools.mjs",
+const TAG_AGENT_FILES = ["mcp-host.mjs", "playwright-proxy.mjs", "runtime-client.mjs", "humanize.mjs", "devtools.mjs", "semantic-observation.mjs", "headless-page.mjs",
   "devtools-live.mjs", "devtools-har.mjs", "devtools-sources.mjs", "devtools-dom.mjs", "form-inspection.mjs", "form-workflow.mjs", "visual-match.mjs",
   "plugins.mjs", "downloads.mjs", "guides.mjs"];
 
@@ -160,14 +160,16 @@ export async function generateReleasedCatalog(tag) {
   ) {
     throw new Error(`${tag} pins a different @playwright/mcp version, capabilities, or filtered tools; its Playwright tool list cannot be reproduced from the installed package`);
   }
-  const playwrightTools = (await listPlaywrightTools(pkg.version)).filter(tool =>
-    !tool.name.startsWith("browser_devtools_") || taggedProxy.includes("DEVTOOLS_TOOLS"));
+  const playwrightTools = (await listPlaywrightTools(pkg.version)).filter(tool => !tool.name.startsWith("browser_devtools_"));
   const tagFiles = new Set(execFileSync("git", ["-C", ROOT, "ls-tree", "--name-only", tag, "agent/"], { encoding: "utf8" }).trim().split(/\r?\n/));
-  const tmp = join(ROOT, `.tmp-${tag}`);
-  rmSync(tmp, { recursive: true, force: true });
+  const tmp = mkdtempSync(join(ROOT, ".tmp-catalog-"));
   mkdirSync(join(tmp, "agent"), { recursive: true });
   try {
     for (const file of TAG_AGENT_FILES) if (tagFiles.has(`agent/${file}`)) writeFileSync(join(tmp, "agent", file), show(`agent/${file}`));
+    if (taggedProxy.includes("DEVTOOLS_TOOLS")) {
+      const { DEVTOOLS_TOOLS } = await import(pathToFileURL(join(tmp, "agent", "devtools.mjs")).href);
+      playwrightTools.push(...DEVTOOLS_TOOLS.map(publicTool));
+    }
     const tools = await listHostTools(join(tmp, "agent", "mcp-host.mjs"), playwrightTools);
     return catalog({
       aliasModeVersion: pkg.version,

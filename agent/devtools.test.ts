@@ -514,30 +514,50 @@ test("semantic actions require an explicit ambiguous match and report verificati
   expect(clicks).toEqual([1]);
 });
 
-test("compact controls act and verify in one call and expire on same-URL navigation", async () => {
+test("compact controls act on the captured element and expire on a new observation or navigation", async () => {
   const { call, context, observer } = setup();
   const frame = context.page.frame as any;
-  const identity = { tag: "button", name: "", type: "", testId: "", label: "", text: "Save" };
-  let matches = 1, clicks = 0;
-  frame.locator = () => ({ evaluate: async () => ({ headings: ["Draft"], controls: [
-    { role: "button", name: "Save", identity, candidates: [{ role: "button", name: "Save" }] },
-  ] }) });
-  frame.getByRole = () => ({ count: async () => matches, evaluate: async () => identity, click: async () => { clicks++; } });
+  let connected = true, clicks = 0;
+  const summary = { notices: [{ role: "heading", text: "Draft" }], controls: [{ role: "button", name: "Save" }] };
+  const element = { ownerFrame: async () => frame, click: async () => { clicks++; } };
+  frame.locator = () => ({ evaluateHandle: async () => ({
+    evaluate: async () => summary,
+    evaluateHandle: async () => ({ asElement: () => connected ? element : null, dispose: async () => {} }),
+    dispose: async () => {},
+  }) });
+  frame.getByRole = () => { throw new Error("Snapshot refs must never resolve by name"); };
   frame.getByText = () => ({ filter: () => ({ first: () => ({ waitFor: async () => {} }) }) });
   try {
     const original = await call("observe", { compact: true });
     const ref = original.controls[0].ref;
-    expect(ref).toBeTruthy();
+    expect(ref).toMatch(/^@e\d+$/);
     expect(original.controls[0].anchor).toBeUndefined();
-    matches = 2;
-    await expect(call("action", { action: "click", ref })).rejects.toThrow("unique element");
-    matches = 1;
-    const reply = await call("action", { action: "click", ref, verify: { text: "Saved" }, observe: true });
-    expect(reply).toMatchObject({ actionCompleted: true, verification: { passed: true }, observation: { headings: ["Draft"] } });
-    expect(reply.observation.controls[0].ref).not.toBe(ref);
+    connected = false;
+    await expect(call("action", { action: "click", ref })).rejects.toThrow("Stale ref");
+    connected = true;
+    const current = await call("observe", { compact: true });
+    await expect(call("action", { action: "click", ref })).rejects.toThrow("Stale ref");
+    const reply = await call("action", { action: "click", ref: current.controls[0].ref, verify: { text: "Saved" }, observe: true });
+    expect(reply).toMatchObject({ actionCompleted: true, verification: { passed: true }, observation: { notices: summary.notices } });
+    expect(reply.observation.controls[0].ref).not.toBe(current.controls[0].ref);
     context.page.emit("framenavigated", frame);
-    await expect(call("action", { action: "click", ref })).rejects.toThrow("unique element");
+    await expect(call("action", { action: "click", ref: reply.observation.controls[0].ref })).rejects.toThrow("Stale ref");
     expect(clicks).toBe(1);
+  } finally { observer.dispose(); }
+});
+
+test("a round validates every step before the first page action or dialog listener", async () => {
+  const { call, context, observer } = setup();
+  let navigations = 0;
+  Object.assign(context.page, { goto: async () => { navigations++; } });
+  try {
+    const goto = { action: "goto", url: "https://fixture.test/" };
+    await expect(call("round", { steps: [goto, { action: "eval" }] })).rejects.toThrow("Unsupported step");
+    await expect(call("round", { steps: [goto, { action: "click", ref: "#save" }] })).rejects.toThrow("snapshot ref");
+    await expect(call("round", { steps: [goto, { action: "goto", url: "file:///fixture" }] })).rejects.toThrow("HTTP or HTTPS");
+    await expect(call("round", { steps: [goto], frameId: "other" })).rejects.toThrow("Round takes");
+    expect(navigations).toBe(0);
+    expect(context.page.listenerCount("dialog")).toBe(0);
   } finally { observer.dispose(); }
 });
 

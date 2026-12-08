@@ -82,6 +82,29 @@ test("backups run only when sign-ins changed and at most once a day, and deletin
   } finally { cleanup(); }
 });
 
+test("snapshot cleanup failure retains the registry and the retry marker", () => {
+  const { store, snapshots, dir, cleanup } = setup();
+  try {
+    const profile = store.getProfile("snap1")!;
+    snapshots.save(profile, null, "manual");
+    store.markAgentTemporary(profile.id);
+    const remove = snapshots.removeProfile.bind(snapshots);
+    snapshots.removeProfile = () => { throw new Error("snapshot file in use"); };
+    expect(() => store.deleteProfile(profile.id)).toThrow("snapshot file in use");
+    expect(store.getProfile(profile.id)).toBeTruthy();
+    expect(store.listAgentTemporary()).toEqual([profile.id]);
+    expect(snapshots.list(profile.id)).toHaveLength(1);
+    snapshots.removeProfile = remove;
+    expect(store.deleteProfile(profile.id)).toBe(true);
+    expect(store.listAgentTemporary()).toEqual([]);
+    expect(readdirSync(join(dir, "snapshots"))).toEqual([]);
+    // A retry also cleans snapshots left behind by an older release.
+    snapshots.save(profile, null, "manual");
+    expect(store.deleteProfile(profile.id)).toBe(false);
+    expect(readdirSync(join(dir, "snapshots"))).toEqual([]);
+  } finally { store.close(); cleanup(); }
+});
+
 test("a rollback is refused while the browser is open", () => {
   const { store, snapshots, cleanup } = setup();
   try {

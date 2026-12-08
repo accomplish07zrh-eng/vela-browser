@@ -99,6 +99,8 @@ function workspace(): string {
     "mcp-host.mjs",
     "playwright-proxy.mjs",
     "devtools.mjs",
+    "semantic-observation.mjs",
+    "headless-page.mjs",
     "devtools-live.mjs",
     "devtools-har.mjs",
     "devtools-sources.mjs",
@@ -184,6 +186,9 @@ test("Windows bundle preparation packages owned Firefox with verified hashes and
     expect(JSON.parse(readFileSync(join(cwd, "src-tauri", "resources", "playwright", "node_modules", "playwright", "package.json"), "utf8")).version).toBe("1.58.0-alpha-2026-01-16");
     expect(JSON.parse(readFileSync(join(cwd, "src-tauri", "resources", "playwright", "node_modules", "zod", "package.json"), "utf8")).version).toBe("1.0.0");
     expect(readFileSync(join(cwd, "src-tauri", "resources", "playwright", "agent", "mcp-host.mjs"), "utf8")).toBe("mcp-host.mjs");
+    for (const file of ["semantic-observation.mjs", "headless-page.mjs"]) {
+      expect(readFileSync(join(cwd, "src-tauri", "resources", "playwright", "agent", file), "utf8")).toBe(file);
+    }
     expect(readFileSync(join(cwd, "src-tauri", "resources", "playwright", "agent", "chromium-fingerprint.mjs"), "utf8")).toBe("chromium-fingerprint.mjs");
     expect(readFileSync(join(cwd, "src-tauri", "binaries", "aliasmode-sidecar-x86_64-pc-windows-msvc.exe"), "utf8")).toBe("sidecar");
     expect(JSON.parse(readFileSync(join(cwd, "src-tauri", "generated", "browser.json"), "utf8"))).toEqual(metadata);

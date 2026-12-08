@@ -229,6 +229,8 @@ export function stageAgentRuntime(cwd: string, playwrightRoot: string): void {
     "playwright-proxy.mjs",
     "humanize.mjs",
     "devtools.mjs",
+    "semantic-observation.mjs",
+    "headless-page.mjs",
     "devtools-live.mjs",
     "devtools-har.mjs",
     "devtools-sources.mjs",

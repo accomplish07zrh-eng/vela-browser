@@ -1,3 +1,5 @@
+import { HeadlessPage, stepFields, validateRound } from "./headless-page.mjs";
+import { elementIdentity, PageRefs, readObservation, staleRef } from "./semantic-observation.mjs";
 // One observer per persistent browser context. Nothing is injected into a page, and no browser
 // option, preference, permission, route, fingerprint, cache or storage value is changed to observe it.
 import { createHash, randomUUID, webcrypto } from "node:crypto";
@@ -113,13 +115,20 @@ export const DEVTOOLS_TOOLS = [
     pageId, frameId: string, selector: string, baselineId: string, snapshotId: string,
     offset: { type: "integer", minimum: 0 }, limit, timeoutMs,
   }, ["action"]),
-  tool("browser_devtools_observe", "Read a compact view of visible controls, headings, dialogs and alerts in the selected frame. Controls include portable anchors for browser_devtools_action when a locator can be inferred. No form values are collected.", {
+  tool("browser_devtools_observe", "Read visible controls, headings, dialogs and alerts. Compact mode includes open shadow roots and nested same-origin frames. The default mode returns portable anchors when a locator can be inferred. No form values are collected.", {
     pageId, frameId: string, selector: string, limit: { type: "integer", minimum: 1, maximum: 40, default: 16 }, timeoutMs,
-    compact: { type: "boolean", description: "Return short, document-scoped control refs instead of portable anchors." },
+    compact: { type: "boolean", description: "Return short @e refs tied to the current page snapshot. A new observation or page navigation expires them." },
   }),
+  tool("browser_devtools_round", "Run ordered goto, fill, click, waitFor and snapshot steps on one page. Use @e refs from its latest round snapshot or compact observation. Returns the before/after URL, focus and dialog changes, new visible text and controls, and an optional viewport JPEG up to 800 by 600 pixels. Native dialogs opened during the round are dismissed.", {
+    pageId,
+    steps: { type: "array", minItems: 1, maxItems: 25, items: { oneOf: Object.entries(stepFields).map(([action, fields]) =>
+      schema({ action: { type: "string", const: action }, ...Object.fromEntries(fields.map(field => [field, field === "ref"
+        ? { type: "string", pattern: "^@e[1-9][0-9]*$" } : string])) }, ["action", ...fields])) } },
+    screenshot: { type: "boolean" },
+  }, ["steps"], false),
   tool("browser_devtools_action", "Operate a uniquely located element by semantics, selector or a portable anchor. Verify a fresh response, popup, navigation, visible text or an element state. Event observers are registered before the action. Action completion and verification have separate results, with correlated evidence.", {
     pageId, frameId: string, action: { type: "string", enum: Object.keys(locatorActions) }, target: elementTarget, anchor: { type: "object", additionalProperties: true },
-    ref: { ...string, description: "A short control ref from a compact browser_devtools_observe result." },
+    ref: { ...string, description: "A short @e ref from this page's latest round snapshot or compact observation." },
     observe: { type: "boolean", description: "Return an updated compact observation with the action and verification result." },
     value: { description: "Text for fill, a key for press, or one or more option values for select_option.", oneOf: [string, { type: "array", items: string }] },
     timeoutMs,
@@ -214,6 +223,16 @@ function json(value, seen = new WeakMap(), path = "$") {
 function globToRegExp(glob) {
   return new RegExp("^" + glob.trim().replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, "\u0000").replace(/\*/g, "[^/]*").replace(/\u0000/g, ".*").replace(/\?/g, ".") + "$", "i");
 }
+// The pinned Chromium/Firefox MCP keeps a modal entry until its own dialog tool clears it.
+// Clear only this dialog on its owning tab, including when the round targets a background tab.
+async function dismissMcpRoundDialog(dialog) {
+  const { Tab } = await import(new URL("lib/mcp/browser/tab.js", import.meta.resolve("playwright/package.json")).href);
+  const tab = Tab.forPage(dialog.page());
+  const state = tab?.modalStates().find(item => item.dialog === dialog);
+  await dialog.dismiss();
+  if (state) tab.clearModalState(state);
+}
+
 function result(value) {
   const normalized = json(value);
   return { content: [{ type: "text", text: JSON.stringify(normalized) }], structuredContent: normalized };
@@ -252,17 +271,6 @@ function urlPath(url) {
   } catch { return url; }
 }
 
-function elementIdentity(element) {
-  const text = value => (value || "").replace(/\s+/g, " ").trim().slice(0, 240);
-  const form = element.form ?? element.closest("form");
-  return {
-    tag: element.localName, type: element.getAttribute("type") || "", name: element.getAttribute("name") || "",
-    testId: element.getAttribute("data-testid") || "", text: text(element.textContent),
-    label: text(element.getAttribute("aria-label")) || text(Array.from(element.labels || [], label => label.textContent).join(" ")),
-    formLabel: form?.getAttribute("aria-label") || "", formName: form?.getAttribute("name") || "",
-  };
-}
-
 function stableCandidate(expected, current, candidate) {
   if (expected.tag !== current.tag || expected.type !== current.type) return false;
   if (expected.formLabel && expected.formLabel !== current.formLabel || expected.formName && expected.formName !== current.formName) return false;
@@ -270,83 +278,6 @@ function stableCandidate(expected, current, candidate) {
   return (!expected.name || expected.name === current.name) && (!expected.label || expected.label === current.label)
     && (!expected.text || expected.text === current.text);
 }
-
-/** Serialized to the observed frame, with the same identity reader used to rebind an anchor. */
-function observeElements(root, limit, readIdentity) {
-  const view = root.ownerDocument.defaultView;
-  const short = value => (value || "").replace(/\s+/g, " ").trim().slice(0, 100);
-  const visible = node => node.getClientRects().length > 0 && !node.closest('[aria-hidden="true"],[inert]')
-    && (node.checkVisibility?.({ opacityProperty: true, visibilityProperty: true })
-      ?? (view.getComputedStyle(node).visibility === "visible" && view.getComputedStyle(node).opacity !== "0"));
-  const roles = ["button", "link", "textbox", "combobox", "checkbox", "radio", "switch", "listbox", "option", "tab", "menuitem", "spinbutton", "slider", "searchbox"];
-  const controlSelector = 'button, a[href], input:not([type="hidden"]), select, textarea, summary, [contenteditable="true"], '
-    + roles.map(role => '[role~="' + role + '"]').join(",");
-  const noticeSelector = 'h1,h2,h3,[role="heading"],[role="alert"],[role="status"],[role="dialog"],dialog[open]';
-  const observedSelector = controlSelector + "," + noticeSelector;
-  const editableSelector = 'input,textarea,select,[contenteditable]:not([contenteditable="false"])';
-  const textWithoutValues = node => {
-    if (!node || node.closest(editableSelector)) return "";
-    if (!node.querySelector(editableSelector)) return node.innerText || "";
-    const walker = node.ownerDocument.createTreeWalker(node, 4);
-    let value = "", count = 0;
-    for (let item; value.length < 200 && count++ < 200 && (item = walker.nextNode());) {
-      const parent = item.parentElement;
-      if (parent && !parent.closest(editableSelector) && visible(parent)) value += " " + item.nodeValue;
-    }
-    return value;
-  };
-  const buttons = { button: "button", a: "link", textarea: "textbox", summary: "button" };
-  const inputRoles = { checkbox: "checkbox", radio: "radio", number: "spinbutton", range: "slider", search: "searchbox",
-    button: "button", submit: "button", reset: "button", image: "button" };
-  const controls = [], notices = [];
-  let truncated = false, visited = 0;
-  const roots = [root];
-  scan: for (const scope of roots) {
-    const walker = root.ownerDocument.createTreeWalker(scope, 1);
-    for (let node = scope.nodeType === 1 ? scope : walker.nextNode(); node; node = walker.nextNode()) {
-      if (++visited > 8000 || (truncated && notices.length === 8)) { truncated = true; break scan; }
-      if (node.shadowRoot) roots.push(node.shadowRoot);
-      if (!node.matches(observedSelector) || !visible(node)) continue;
-      if (node.matches(noticeSelector)) {
-        if (notices.length < 8) {
-          const text = short(node.getAttribute("aria-label") || textWithoutValues(node));
-          if (text) notices.push({ role: node.getAttribute("role") || (node.localName === "dialog" ? "dialog" : "heading"), text });
-        }
-      }
-      if (!node.matches(controlSelector)) continue;
-      if (controls.length >= limit) { truncated = true; continue; }
-      const { tag, type, name, testId, label, formLabel, formName } = readIdentity(node);
-      const explicitRole = node.getAttribute("role")?.split(/\s+/).find(role => roles.includes(role));
-      const role = explicitRole || buttons[tag] || (tag === "input" ? (inputRoles[node.type] || "textbox")
-        : tag === "select" ? (node.multiple || node.size > 1 ? "listbox" : "combobox") : "textbox");
-      const editable = node.isContentEditable || ["input", "select", "textarea"].includes(tag);
-      const labelledBy = node.getAttribute("aria-labelledby")?.trim().split(/\s+/)
-        .map(id => textWithoutValues(node.getRootNode().getElementById?.(id))).filter(Boolean).join(" ");
-      const nameText = short(labelledBy || label || (!editable && textWithoutValues(node)) || node.getAttribute("placeholder"));
-      const scoped = formLabel && formLabel.length <= 100 ? { within: { role: "form", name: formLabel } } : {};
-      const candidates = [];
-      if (testId && testId.length <= 100) candidates.push({ ...scoped, testId });
-      if (label && label.length <= 100) candidates.push({ ...scoped, label });
-      if (nameText && (labelledBy || label || !editable)) candidates.push({ ...scoped, role, name: nameText });
-      if (node.id && node.id.length <= 100) candidates.push({ ...scoped, selector: "#" + view.CSS.escape(node.id) });
-      if (name && name.length <= 100) candidates.push({ ...scoped, selector: tag + "[name=" + view.CSS.escape(name) + "]" });
-      const identity = { tag, type,
-        ...(name && name.length <= 100 ? { name } : {}), ...(label && label.length <= 100 ? { label } : {}),
-        ...(!editable && !node.querySelector(editableSelector) && node.textContent?.trim() && node.textContent.length <= 100 ? { text: short(node.textContent) } : {}),
-        ...(formLabel && formLabel.length <= 100 ? { formLabel } : {}), ...(formName && formName.length <= 100 ? { formName } : {}),
-      };
-      const disabled = node.matches(":disabled") || !!node.closest('[aria-disabled="true"]');
-      const required = node.matches(":required") || node.getAttribute("aria-required") === "true";
-      const invalid = node.hasAttribute("aria-invalid") && node.getAttribute("aria-invalid") !== "false";
-      controls.push({ role, name: nameText, ...(disabled ? { disabled } : {}), ...(required ? { required } : {}),
-        ...(invalid ? { invalid } : {}), identity, candidates });
-    }
-  }
-  return { controls, notices, truncated };
-}
-
-const readObservation = new Function("root", "limit",
-  "return (" + observeElements.toString() + ")(root, limit, " + elementIdentity.toString() + ")");
 
 function verifyAction(page, frame, verify) {
   if (verify === undefined) return undefined;
@@ -555,9 +486,7 @@ export class BrowserDevtools {
     this.sourceSessions = new Map();
     this.tracepoints = new Map();
     this.domSnapshots = new Map();
-    this.controlSnapshots = new Map();
-    this.frameNavigations = new WeakMap();
-    this.controlSnapshotId = 0;
+    this.controlRefs = new Map();
     this.sequence = 0;
     this.maxEvents = maxEvents;
     this.maxRequests = maxRequests;
@@ -687,7 +616,6 @@ export class BrowserDevtools {
       }
     });
     this.listen(page, "framenavigated", frame => {
-      this.frameNavigations.set(frame, this.navigationCount(frame) + 1);
       const frameId = this.frameId(frame, page);
       const opener = this.popupOpeners.get(page);
       this.log("navigation", page, { frameId, url: frame.url(), ...(opener && frame === page.mainFrame() ? { openerPageId: this.pageIds.get(opener), popupPageId: this.pageIds.get(page) } : {}) });
@@ -732,13 +660,14 @@ export class BrowserDevtools {
       this.listen(socket, "socketerror", text => this.log("websocket-error", page, { socketId, text }));
       this.listen(socket, "close", () => { this.log("websocket-close", page, { socketId }); this.unlisten(socket); });
     });
-    // A dialog listener changes Playwright's automatic-dismiss behavior. Do not install one:
-    // the official MCP handler remains the only owner of modal dialogs.
+    // Passive observation leaves native dialogs to the normal MCP handler.
     this.listen(page, "download", download => this.log("download", page, { url: download.url(), suggestedFilename: download.suggestedFilename() }));
     this.listen(page, "worker", worker => this.watchWorker(worker, page, "worker"));
     for (const worker of page.workers?.() ?? []) this.watchWorker(worker, page, "worker");
     this.listen(page, "close", () => {
       this.log("page-closed", page); this.pages.delete(id);
+      this.controlRefs.get(page)?.dispose();
+      this.controlRefs.delete(page);
       for (const [frameId, item] of this.frames) if (item.page === page) {
         this.frames.delete(frameId); this.closeTargetSource(item.frame);
       }
@@ -1278,52 +1207,42 @@ export class BrowserDevtools {
     }
     return { version: 1, page: { id: this.pageIds.get(page), path: urlPath(page.url()) }, frames };
   }
+  refsFor(page) {
+    let refs = this.controlRefs.get(page);
+    if (!refs) this.controlRefs.set(page, refs = new PageRefs(page));
+    return refs;
+  }
   async compactObservation(args) {
     const { page, frame } = this.selectFrame(args);
     const timeout = integer(args.timeoutMs, 5000, 1, 20000), limit = integer(args.limit, 16, 1, 40);
     const locator = frame.locator(args.selector ?? ":root");
-    const navigations = this.navigationCount(frame);
-    const observation = await locator.evaluate(readObservation, limit, { timeout });
-    const scope = this.anchorScope(page, frame);
-    const durableScope = [scope.page, ...scope.frames].every(segment => /^https?:\/\//.test(segment.path) && segment.path.length <= 2048);
-    const url = urlPath(frame.url());
     const target = { pageId: this.pageIds.get(page), frameId: this.frameId(frame, page) };
-    const snapshotId = args.compact === true && navigations === this.navigationCount(frame)
-      ? `${this.id.slice(0, 8)}-${(++this.controlSnapshotId).toString(36)}` : undefined;
-    if (snapshotId) {
-      if (this.controlSnapshots.size >= 12) this.controlSnapshots.delete(this.controlSnapshots.keys().next().value);
-      this.controlSnapshots.set(snapshotId, { ...target, navigations, url: frame.url(), controls: observation.controls,
-        expires: Date.now() + 60_000 });
-    }
-    return { ...target, url: url.startsWith("data:") ? "data:" : url.slice(0, 2048),
-      ...observation, controls: observation.controls.map(({ identity, candidates, ...control }, index) => ({
+    let observation;
+    if (args.compact === true) {
+      observation = await this.refsFor(page).observe(frame, locator, { limit }, timeout);
+    } else {
+      this.controlRefs.get(page)?.reset();
+      const observed = await locator.evaluate(readObservation, limit, { timeout });
+      const scope = this.anchorScope(page, frame);
+      const durableScope = [scope.page, ...scope.frames].every(segment => /^https?:\/\//.test(segment.path) && segment.path.length <= 2048);
+      observation = { ...observed, controls: observed.controls.map(({ identity, candidates, ...control }) => ({
         ...control,
-        ...(candidates.length && args.compact !== true && durableScope ? { anchor: { ...scope, identity, candidates } } : {}),
-        ...(snapshotId && candidates.length ? { ref: `${snapshotId}:${index + 1}` } : {}),
+        ...(candidates.length && durableScope ? { anchor: { ...scope, identity, candidates } } : {}),
       })) };
+    }
+    const url = urlPath(frame.url());
+    return { ...target, url: url.startsWith("data:") ? "data:" : url.slice(0, 2048), ...observation };
   }
-  navigationCount(frame) { return this.frameNavigations.get(frame) ?? 0; }
-  async resolveControlRef(args, deadline) {
-    if (typeof args.ref !== "string") throw new Error("Choose a control ref from browser_devtools_observe");
-    const [id, position, extra] = args.ref.split(":");
-    const record = this.controlSnapshots.get(id);
-    if (!record || extra !== undefined || !/^[1-9]\d*$/.test(position) || record.expires <= Date.now()) {
-      throw new Error("The control ref expired. Observe the current page again");
+  async resolveControlRef(args) {
+    for (const [page, refs] of this.controlRefs) {
+      if (!refs.refs.has(args.ref)) continue;
+      if (args.pageId && args.pageId !== this.pageIds.get(page)) break;
+      const target = await refs.resolve(args.ref);
+      if (!args.frameId || [target.frame, target.snapshotFrame].some(frame => this.frameId(frame, page) === args.frameId)) return target;
+      await target.dispose();
+      break;
     }
-    const { page, frame } = this.selectFrame(record);
-    if (args.pageId && args.pageId !== record.pageId || args.frameId && args.frameId !== record.frameId) {
-      throw new Error("This control ref belongs to a different page or frame");
-    }
-    const current = () => !page.isClosed?.() && !frame.isDetached?.() &&
-      record.navigations === this.navigationCount(frame) && frame.url() === record.url;
-    const control = record.controls[Number(position) - 1];
-    if (control && current()) for (const candidate of control.candidates) {
-      const locator = elementLocator(frame, candidate);
-      if (await locator.count() !== 1) continue;
-      const identity = await locator.evaluate(elementIdentity, undefined, { timeout: Math.max(1, deadline - Date.now()) }).catch(() => undefined);
-      if (current() && identity && stableCandidate(control.identity, identity, candidate)) return { page, frame, locator, current };
-    }
-    throw new Error("The control ref no longer identifies a unique element in this document");
+    throw staleRef(args.ref);
   }
   async createAnchor(args) {
     const { page, frame } = this.selectFrame(args);
@@ -1632,6 +1551,19 @@ export class BrowserDevtools {
     }
     if (name === "browser_devtools_anchor") return result(await this.createAnchor(args));
     if (name === "browser_devtools_observe") return result(await this.compactObservation(args));
+    if (name === "browser_devtools_round") {
+      if (Object.keys(args).some(key => !["profileId", "pageId", "steps", "screenshot"].includes(key))) throw new Error("Round takes profileId, pageId, steps and screenshot");
+      validateRound(args);
+      const page = this.selectPage(args.pageId);
+      const round = new HeadlessPage(page, this.refsFor(page));
+      const { screenshot, ...receipt } = await round.run(args, this.engine === "webkit" ? undefined : dismissMcpRoundDialog);
+      const reply = result({ ok: true, ...(args.profileId ? { profileId: args.profileId } : {}), pageId: this.pageIds.get(page), ...receipt });
+      if (screenshot) {
+        reply.structuredContent.screenshot = screenshot;
+        reply.content.push({ type: "image", ...screenshot });
+      }
+      return reply;
+    }
     if (name === "browser_devtools_action") {
       if (!Object.hasOwn(locatorActions, args.action)) throw new Error("Unknown developer action");
       if ((args.action === "fill" || args.action === "press") && typeof args.value !== "string") throw new Error("This action requires a string value");
@@ -1642,19 +1574,20 @@ export class BrowserDevtools {
       const timeout = integer(args.timeoutMs, 5000, 1, 20000);
       const deadline = Date.now() + timeout;
       if ([args.target, args.anchor, args.ref].filter(value => value !== undefined).length !== 1) throw new Error("Choose one of target, anchor or ref");
-      const { page, frame, locator: anchored, candidate, current } = args.ref !== undefined ? await this.resolveControlRef(args, deadline)
-        : args.anchor ? await this.resolveAnchor(args, deadline) : this.selectFrame(args);
-      const verify = verifyAction(page, frame, args.verify);
-      const locator = anchored ?? elementLocator(frame, args.target);
-      const index = integer(args.target?.index, undefined, 0);
-      const target = index === undefined ? locator : locator.nth(index);
-      if (index === undefined && await locator.count() > 1) throw new Error("The action target matched multiple elements. Narrow the target or provide an index.");
-      const scope = { pageId: this.pageIds.get(page), frameId: this.frameId(frame, page), action: args.action };
-      const evidence = this.observeAction(page, frame, args.verify);
+      const refTarget = args.ref !== undefined ? await this.resolveControlRef(args) : undefined;
+      const { page, frame, locator: anchored, candidate } = refTarget ?? (args.anchor ? await this.resolveAnchor(args, deadline) : this.selectFrame(args));
+      let evidence;
       try {
+        const verify = verifyAction(page, frame, args.verify);
+        const locator = anchored ?? (refTarget ? undefined : elementLocator(frame, args.target));
+        const index = integer(args.target?.index, undefined, 0);
+        const target = refTarget?.element ?? (index === undefined ? locator : locator.nth(index));
+        if (locator && index === undefined && await locator.count() > 1) throw new Error("The action target matched multiple elements. Narrow the target or provide an index.");
+        const scope = { pageId: this.pageIds.get(page), frameId: this.frameId(frame, page), action: args.action };
+        evidence = this.observeAction(page, frame, args.verify);
         let actionError, verification = null;
         try {
-          if (current && !current()) throw new Error("The document changed after the compact observation");
+          if (refTarget && !refTarget.current()) throw staleRef(args.ref);
           await locatorActions[args.action](target, { timeout: Math.max(1, deadline - Date.now()) }, args.value);
         }
         catch (error) { actionError = errorText(error); }
@@ -1665,7 +1598,8 @@ export class BrowserDevtools {
         }
         let observation, observationError;
         if (args.observe === true && actionError === undefined) {
-          const frameId = frame.isDetached?.() ? undefined : scope.frameId;
+          const observedFrame = refTarget?.snapshotFrame ?? frame;
+          const frameId = observedFrame.isDetached?.() ? this.frameId(page.mainFrame(), page) : this.frameId(observedFrame, page);
           try { observation = await this.compactObservation({ pageId: scope.pageId, frameId, compact: true, timeoutMs: Math.min(1000, timeout) }); }
           catch (error) { observationError = errorText(error); }
         }
@@ -1675,7 +1609,8 @@ export class BrowserDevtools {
           evidence: { since: evidence.since, until: this.sequence, records: evidence.entries } });
         return actionError === undefined ? reply : { ...reply, isError: true };
       } finally {
-        evidence.close();
+        evidence?.close();
+        await refTarget?.dispose();
       }
     }
     if (name === "browser_devtools_storage") {
@@ -2001,7 +1936,8 @@ export class BrowserDevtools {
     for (const target of this.sourceSessions.keys()) this.closeTargetSource(target);
     this.runtimeSources.clear(); this.tracepoints.clear();
     this.domSnapshots.clear();
-    this.controlSnapshots.clear();
+    for (const refs of this.controlRefs.values()) refs.dispose();
+    this.controlRefs.clear();
     for (const capture of this.captures.values()) capture.dispose();
     this.captures.clear();
     this.events.length = 0; this.requests.clear(); this.pages.clear(); this.frames.clear(); this.workers.clear();

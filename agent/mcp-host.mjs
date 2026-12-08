@@ -36,11 +36,12 @@ function firefoxTools(tools) {
 function safeBrowserResult(value) {
   if (value?.engine !== "firefox" && value?.engine !== "webkit") return value;
   const {
-    profileId, running, state, engine, capabilities, headless, alreadyOpen,
+    ok, profileId, running, state, engine, capabilities, headless, alreadyOpen,
     ownedByConnection, attachedExisting, selected, closed, sync, deleted, detached,
     proxyType, proxyNodeId, proxyNodeName, proxyCountry,
   } = value;
   return {
+    ...(ok !== undefined ? { ok } : {}),
     ...(profileId !== undefined ? { profileId } : {}),
     ...(running !== undefined ? { running } : {}),
     ...(state !== undefined ? { state } : {}),
@@ -153,7 +154,7 @@ const ALIAS_TOOLS = [
   },
 {
     name: "vela_profile_delete",
-    description: "Delete a closed Vela Browser profile.",
+    description: "Delete a closed Vela Browser profile and its local browser data. Returns ok and profileId after confirming the data directory is absent. The deleted flag says whether this call removed a profile.",
     annotations: toolAnnotations("Delete a Vela Browser profile", { destructive: true }),
     inputSchema: {
       type: "object",
@@ -952,7 +953,7 @@ export async function createVelaBrowserMcp(options = {}) {
           if (args.profileId === selectedProfileId) await publishTools().catch(() => {});
         }
         return toolResult(safeBrowserResult({
-          profileId: opened.profileId,
+          ok: true, profileId: opened.profileId,
           ...((opened.engine === "firefox" || opened.engine === "webkit")
             ? { engine: opened.engine, capabilities: opened.capabilities }
             : { port: opened.port }),
@@ -1001,10 +1002,14 @@ export async function createVelaBrowserMcp(options = {}) {
       }
       const known = (tool) => toolsFor(session).some((entry) => entry.name === tool);
       let writeToken;
-      const actOne = (tool, toolArguments) => session.engine !== "chromium"
-        ? runtime.call(`${session.engine}.tools.call`, { profileId: target, name: tool, arguments: toolArguments,
-          humanize: { ...humanize, agent: agent() }, ...(writeToken ? { writeToken } : {}) })
-        : session.humanizer ? session.humanizer.call(tool, toolArguments) : session.proxy.callTool(tool, toolArguments);
+      const actOne = (tool, args) => {
+        // The receipt names the profile actually selected by this connection, including inside browser_batch.
+        const toolArguments = tool === "browser_devtools_round" ? { ...args, profileId: target } : args;
+        return session.engine !== "chromium"
+          ? runtime.call(`${session.engine}.tools.call`, { profileId: target, name: tool, arguments: toolArguments,
+            humanize: { ...humanize, agent: agent() }, ...(writeToken ? { writeToken } : {}) })
+          : session.humanizer ? session.humanizer.call(tool, toolArguments) : session.proxy.callTool(tool, toolArguments);
+      };
       let act;
       if (name === "browser_batch") {
         const steps = Array.isArray(toolArgs.steps) ? toolArgs.steps : [];

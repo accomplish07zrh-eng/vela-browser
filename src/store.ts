@@ -912,15 +912,14 @@ export class ProfileStore {
 
   /** Delete a profile and its launch row. Returns true if a row was removed. */
   deleteProfile(id: string): boolean {
-    const deleted = this.transaction(() => {
+    return this.transaction(() => {
       if (this.isDeletionProtected(id)) return false;
+      // Keep the registry and retry marker until even a previously orphaned snapshot is gone.
+      this.snapshots?.removeProfile(id);
       this.db.query(`DELETE FROM launches WHERE profile_id = ?`).run(id);
       this.db.query(`DELETE FROM agent_temporary_profiles WHERE profile_id = ?`).run(id);
       return this.db.query(`DELETE FROM profiles WHERE id = ?`).run(id).changes > 0;
     })();
-    // A profile deleted for good takes its snapshots with it.
-    if (deleted) { try { this.snapshots?.removeProfile(id); } catch { /* best effort */ } }
-    return deleted;
   }
 
   markAgentTemporary(profileId: string): void {

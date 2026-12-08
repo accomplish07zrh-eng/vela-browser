@@ -94,7 +94,8 @@ function harness(options: {
     // The post-stop cache delete blocks deletion until it ends.
     cacheCleanupSettled: async (id: string) => { events.push(`cache-settled:${id}`); cacheClearing = false; },
     profileDeletionBlocked: () => cacheClearing,
-    removeUserDataDir: (id: string) => events.push(`remove-data:${id}`),
+    userDataDirExists: () => profileExists,
+    removeUserDataDir: (id: string) => { events.push(`remove-data:${id}`); return true; },
   };
   const admission = {
     run: async (_operation: unknown, fn: () => Promise<unknown>) => await fn(),
@@ -170,6 +171,61 @@ test("Agent deletion respects protection set while waiting for browser cache cle
   expect(await h.session.enqueue(wire("profiles.delete", { profileId: "profile1" }))).toMatchObject({ ok: false, error: { code: "profile_protected" } });
   expect(h.profileExists()).toBe(true);
   expect(h.events).toEqual([]);
+});
+
+test("delete keeps the registry and temporary marker if physical removal is unconfirmed", async () => {
+  const h = harness({ temporary: true });
+  const remove = h.deps.launcher.removeUserDataDir;
+  const request = wire("profiles.delete", { profileId: "profile1" });
+  for (const failure of [() => false, () => { throw new Error("file in use"); }]) {
+    h.deps.launcher.removeUserDataDir = failure;
+    expect(await h.session.enqueue(request)).toMatchObject({ ok: false, error: { code: "delete_unconfirmed" } });
+    expect(h.profileExists()).toBe(true);
+    expect(h.temporary()).toBe(true);
+  }
+  h.deps.launcher.removeUserDataDir = remove;
+  expect(await h.session.enqueue(request)).toMatchObject({ ok: true, result: { ok: true, profileId: "profile1", deleted: true } });
+  expect(await h.session.enqueue(request)).toMatchObject({ ok: true, result: { ok: true, profileId: "profile1", deleted: false } });
+  h.deps.launcher.userDataDirExists = () => true;
+  expect(await h.session.enqueue(request)).toMatchObject({ ok: false, error: { code: "delete_unconfirmed" } });
+  expect(h.events.filter(event => event === "remove-data:profile1")).toHaveLength(1);
+});
+
+test("a failed snapshot cleanup reports an unconfirmed deletion and can be retried", async () => {
+  const h = harness({ temporary: true });
+  const remove = h.deps.store.deleteProfile;
+  h.deps.store.deleteProfile = () => { throw new Error("snapshot is in use"); };
+  const request = wire("profiles.delete", { profileId: "profile1" });
+  expect(await h.session.enqueue(request)).toMatchObject({ ok: false, error: { code: "delete_unconfirmed" } });
+  expect(h.temporary()).toBe(true);
+  h.deps.store.deleteProfile = remove;
+  expect(await h.session.enqueue(request)).toMatchObject({ ok: true, result: { ok: true, profileId: "profile1", deleted: true } });
+});
+
+test("remote deletion checks the hub and finishes local data cleanup on retry", async () => {
+  const h = harness();
+  let locked = true, hubExists = true;
+  const remote = {
+    async deleteProfiles() {
+      if (locked) return { deleted: 0, locked: ["profile1"] };
+      const deleted = Number(hubExists);
+      hubExists = false;
+      return { deleted, locked: [] };
+    },
+    async listProfiles() { return hubExists ? [{ id: "profile1" }] : []; },
+  };
+  const session = new AgentControlSession({ ...h.deps, remote: remote as any });
+  const request = wire("profiles.delete", { profileId: "profile1" });
+  expect(await session.enqueue(request)).toMatchObject({ ok: false, error: { code: "profile_open" } });
+  expect(h.events).not.toContain("remove-data:profile1");
+  const remove = h.deps.launcher.removeUserDataDir;
+  h.deps.launcher.removeUserDataDir = () => false;
+  locked = false;
+  expect(await session.enqueue(request)).toMatchObject({ ok: false, error: { code: "delete_unconfirmed" } });
+  expect(h.profileExists()).toBe(true);
+  h.deps.launcher.removeUserDataDir = remove;
+  expect(await session.enqueue(request)).toMatchObject({ ok: true, result: { ok: true, profileId: "profile1", deleted: true } });
+  expect(h.profileExists()).toBe(false);
 });
 
 test("a protected temporary profile closes and keeps its stored data", async () => {
@@ -491,8 +547,8 @@ test("Local profiles.create sets the timezone from the proxy", async () => {
     const response = await session.enqueue(wire("profiles.create", {
       input: { name: "agent", proxy: { type: "http", host: "proxy.example", port: "8080" } },
     }));
-    expect(response).toMatchObject({ ok: true });
     expect(saved).toHaveLength(1);
+    expect(response).toMatchObject({ ok: true, result: { ok: true, profileId: saved[0].id, id: saved[0].id, temporary: false } });
     expect(saved[0]).toMatchObject({ timezone: "Europe/Paris", locale: "fr-FR" });
   } finally {
     globalThis.fetch = realFetch;

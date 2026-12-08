@@ -5,16 +5,15 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { createServer, request as httpRequest } from "node:http";
 import { connect } from "node:net";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { WebSocketServer } from "ws";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { createVelaBrowserMcp } from "../agent/mcp-host.mjs";
 import { DEVTOOLS_TOOLS } from "../agent/devtools.mjs";
 import { AGENT_CONTROL_PROTOCOL, AgentControlSession } from "../src/agent-control.ts";
 import { LifecycleAdmissionController } from "../src/lifecycle-admission.ts";
 import { ProfileStore } from "../src/store.ts";
 import { Launcher } from "../src/launcher.ts";
-import { buildNewProfile } from "../src/create.ts";
 import { scanPlugins } from "../src/plugins.ts";
 import { fingerprintProbe, type FingerprintSample } from "../src/diagnose.ts";
 import { runPlaywrightWorker } from "../src/playwright-runtime.ts";
@@ -46,6 +45,36 @@ const fixture = createServer((request, response) => { void (async () => {
   if (url.pathname === "/worker.js") { response.writeHead(200, { "content-type": "text/javascript" }); response.end("globalThis.workerMarker = 'worker'; console.warn('worker-ready'); setInterval(() => {}, 60000);"); return; }
   response.setHeader("content-type", "text/html; charset=utf-8");
   if (url.pathname === "/frame") { response.end("<!doctype html><p id=frame>iframe fixture</p>"); return; }
+  if (url.pathname === "/refs" || url.pathname === "/round") {
+    response.end(`<!doctype html><div id=host></div><button id=original>Replaceable</button>
+      <button onclick="let node = document.querySelector('#original'); node.replaceWith(node.cloneNode(true))">Replace</button>
+      <iframe src=/refs-outer width=540 height=240></iframe><script>
+      const shadow = document.querySelector('#host').attachShadow({mode:'open'});
+      shadow.innerHTML = '<input aria-label="Shadow field"><output></output>';
+      shadow.querySelector('input').oninput = () => shadow.querySelector('output').textContent = 'Shadow field filled';
+      </script>`);
+    return;
+  }
+  if (url.pathname === "/refs-outer") { response.end('<!doctype html><iframe src=/refs-inner width=480 height=180></iframe>'); return; }
+  if (url.pathname === "/refs-inner") {
+    response.end(`<!doctype html><div id=nested></div><script>
+      const shadow = document.querySelector('#nested').attachShadow({mode:'open'});
+      shadow.innerHTML = '<button>Nested shadow button</button>';
+      const button = shadow.querySelector('button');
+      button.onclick = () => {
+        button.textContent = 'Nested clicked';
+        if (top.location.pathname === '/round') {
+          button.focus();
+          const panel = document.createElement('section');
+          panel.setAttribute('role', 'dialog'); panel.setAttribute('aria-label', 'Round result');
+          panel.innerHTML = '<p>Round complete</p><button>Review result</button>';
+          shadow.append(panel);
+          alert('Round receipt');
+        }
+      };
+      </script>`);
+    return;
+  }
   response.end(`<!doctype html><meta charset=utf-8><title>MCP fixture</title><style>#target{color:rgb(32, 48, 64)}</style>
     <p id=target data-original=yes>original</p><input aria-label="Input">
     <button id=run onclick="this.textContent='clicked'">Run</button><iframe src=/frame></iframe>
@@ -114,13 +143,17 @@ writeFileSync(join(pluginRoot, "vela-check", "index.mjs"), `export default (vela
   } };
 };
 `);
-const manager = new AgentControlSession({ store, launcher, admission: new LifecycleAdmissionController(), plugins: () => scanPlugins(pluginRoot).specs });
+const manager = new AgentControlSession({ store, launcher, admission: new LifecycleAdmissionController(),
+  proxyTimezoneFetch: async () => Response.json({ status: "success", timezone: "Etc/UTC" }), plugins: () => scanPlugins(pluginRoot).specs });
 let requestNumber = 0;
 const runtime = { async call(method: string, params: any = {}) {
   const response = await manager.enqueue(JSON.stringify({ protocol: AGENT_CONTROL_PROTOCOL, id: ++requestNumber, method, params }));
   if (!response.ok) throw new Error(`${response.error?.code}: ${response.error?.message}`);
   return response.result;
 }, close() { void manager.disconnect(); } };
+const runtimeRoot = process.env.ALIASMODE_PLAYWRIGHT_RUNTIME;
+const hostModule = runtimeRoot ? pathToFileURL(resolve(runtimeRoot, "agent", "mcp-host.mjs")) : new URL("../agent/mcp-host.mjs", import.meta.url);
+const { createVelaBrowserMcp } = await import(hostModule.href);
 const host = await createVelaBrowserMcp({ discovered: { client: runtime } });
 const client = new Client({ name: "vela-devtools-acceptance", version: "0.1.3" }, { capabilities: {} });
 const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
@@ -143,12 +176,15 @@ async function until(read: () => Promise<any>, accept: (value: any) => boolean) 
 }
 try {
   for (const engine of (process.argv.slice(2).length ? process.argv.slice(2) : ["chromium", "firefox", "webkit"]) as ProfileEngine[]) {
-    const profiles = ["a", "b"].map(name => buildNewProfile({ engine, name: `MCP ${engine} ${name}`, screen: "1280x800",
-      proxy: { type: "http", host: "127.0.0.1", port: String(proxyPort), user: `mcp-${name}`, pass: "fixture-only" },
-      ...(engine === "chromium" ? { chromiumRuntime: "aliasmode" } : {}) }, () => false));
-    const evidence: any = report.engines[engine] = { profiles: profiles.map(profile => profile.id), baselines: [] };
+    const created = await Promise.all(["a", "b"].map(name => call("vela_profile_create", { engine, name: `MCP ${engine} ${name}`,
+      screen: "1280x800", proxy: { type: "http", host: "127.0.0.1", port: String(proxyPort), user: `mcp-${name}`, pass: "fixture-only" },
+      ...(engine === "chromium" ? { chromiumRuntime: "vela" } : {}) })));
+    const profiles = created.map(receipt => store.getProfile(receipt.profileId)!);
+    check(`${engine}: public create receipts identify two distinct registered profiles`, created.every((receipt, i) => receipt.ok === true
+      && receipt.id === receipt.profileId && receipt.temporary === false && profiles[i]?.id === receipt.profileId) && created[0].profileId !== created[1].profileId);
+    const evidence: any = report.engines[engine] = { profiles: profiles.map(profile => profile.id), baselines: [], lifecycle: { created, closed: [], deleted: [] } };
     for (const profile of profiles) {
-      store.upsertProfile(profile); ids.push(profile.id);
+      ids.push(profile.id);
       await launcher.start(profile.id, [], { autoNavigate: false });
       const readWitness = () => runPlaywrightWorker<FingerprintSample[]>("page", { endpoint: store.getLaunch(profile.id)!.ws,
         kind: "scripts", url: origin, scripts: ["new Promise((resolve,reject) => { const deadline=Date.now()+15000; const read=()=>{const node=document.querySelector('#baseline'); if(node)resolve(JSON.parse(node.textContent)); else if(Date.now()>deadline)reject(new Error('Page fingerprint timed out')); else setTimeout(read,50);}; read(); })"] });
@@ -200,7 +236,85 @@ try {
       { tool: "browser_navigate", arguments: { url: `${origin}/` } },
       { tool: "browser_snapshot" },
     ] } });
-    check(`${engine}: several actions run as one browser_batch call`, !batch.isError && String(batch.content?.[0]?.text).startsWith("Ran 2 steps"));
+    check(`${engine}: several actions run as one browser_batch call`, !batch.isError && String(batch.content?.[0]?.text).startsWith("Ran 2 steps")
+      && batch.content.slice(1).some((part: any) => part.type === "text" && part.text.includes("Run")));
+    const navigateRefs = async (path: string) => {
+      const response = await client.callTool({ name: "browser_navigate", arguments: { profileId: b.profileId, url: `${origin}${path}` } });
+      assert.ok(!response.isError, JSON.stringify(response.content));
+    };
+    const stale = async (ref: string) => {
+      const reply = await client.callTool({ name: "browser_devtools_action", arguments: { ...b, action: "click", ref } });
+      return reply.isError === true && JSON.stringify(reply.content).includes("Stale ref");
+    };
+    await navigateRefs("/refs");
+    const refPage = await until(() => developer("observe", { ...b, compact: true }),
+      result => result.controls.some((item: any) => item.name === "Nested shadow button"));
+    const shadowField = refPage.controls.find((item: any) => item.name === "Shadow field");
+    const nestedButton = refPage.controls.find((item: any) => item.name === "Nested shadow button");
+    check(`${engine}: MCP returns @e refs for shadow DOM and two same-origin frame levels`,
+      /^@e\d+$/.test(shadowField?.ref) && /^@e\d+$/.test(nestedButton.ref) && nestedButton.frame === "main/1/1");
+    const filled = await developer("action", { ...b, action: "fill", ref: shadowField.ref, value: "test", verify: { text: "Shadow field filled" } });
+    const nestedReceipt = await developer("action", { ...b, action: "click", ref: nestedButton.ref, observe: true, verify: { text: "Nested clicked" } });
+    check(`${engine}: public MCP dispatch fills and clicks the original shadow and nested elements`,
+      filled.actionCompleted && filled.verification.passed && nestedReceipt.actionCompleted && nestedReceipt.verification.passed);
+    check(`${engine}: a new MCP compact observation expires prior refs`, await stale(nestedButton.ref));
+    const replaceable = nestedReceipt.observation.controls.find((item: any) => item.name === "Replaceable");
+    const replace = nestedReceipt.observation.controls.find((item: any) => item.name === "Replace");
+    await developer("action", { ...b, action: "click", ref: replace.ref });
+    check(`${engine}: a same-name replacement is rejected`, await stale(replaceable.ref));
+    await navigateRefs("/refs");
+    check(`${engine}: a same-URL navigation expires MCP refs`, await stale(replace.ref));
+    const start = await developer("round", { pageId: b.pageId, steps: [{ action: "goto", url: `${origin}/round` },
+      { action: "waitFor", text: "Nested shadow button" }, { action: "snapshot" }] });
+    check(`${engine}: round navigation reports the exact URL change and issues refs`, start.ok === true && start.profileId === b.profileId
+      && start.pageId === b.pageId && start.diff.url.from === `${origin}/refs` && start.diff.url.to === `${origin}/round`
+      && start.snapshot.elements.some((item: any) => item.name === "Shadow field" && /^@e[1-9]\d*$/.test(item.ref)) && !start.screenshot);
+    const initialButton = start.snapshot.elements.find((item: any) => item.name === "Nested shadow button").ref;
+    const observed = await developer("observe", { ...b, compact: true });
+    const fieldRef = observed.controls.find((item: any) => item.name === "Shadow field").ref;
+    const buttonRef = observed.controls.find((item: any) => item.name === "Nested shadow button").ref;
+    const roundRefFails = async (target: typeof b, ref: string) => {
+      const reply = await client.callTool({ name: "browser_devtools_round", arguments: { ...target, steps: [{ action: "click", ref }] } });
+      return reply.isError === true && JSON.stringify(reply.content).includes("Stale ref");
+    };
+    const knownPages = (await developer("pages", b)).pages.map((page: any) => page.pageId);
+    const tab = await client.callTool({ name: "browser_tabs", arguments: { profileId: b.profileId, action: "new" } });
+    assert.ok(!tab.isError, JSON.stringify(tab.content));
+    const sibling = (await developer("pages", b)).pages.find((page: any) => !knownPages.includes(page.pageId));
+    const other = { profileId: b.profileId, pageId: sibling.pageId };
+    const siblingRound = await call("browser_batch", { profileId: other.profileId, steps: [{ tool: "browser_devtools_round",
+      arguments: { profileId: a.profileId, pageId: other.pageId, steps: [{ action: "snapshot" }] } }] });
+    check(`${engine}: a round inside browser_batch uses the enclosing profile and requested tab`, siblingRound.ok === true
+      && siblingRound.profileId === other.profileId && siblingRound.pageId === other.pageId);
+    check(`${engine}: round refs expire on observe and are rejected in another tab or profile`, await roundRefFails(b, initialButton)
+      && await roundRefFails(other, buttonRef) && await roundRefFails(a, buttonRef));
+    const response: any = await client.callTool({ name: "browser_devtools_round", arguments: { ...b, screenshot: true, steps: [
+      { action: "fill", ref: fieldRef, value: "private fixture value" }, { action: "click", ref: buttonRef },
+      { action: "waitFor", text: "Round complete" }, { action: "snapshot" }] } });
+    assert.ok(!response.isError, JSON.stringify(response.content));
+    const { snapshot, diff, screenshot } = response.structuredContent;
+    check(`${engine}: one four-step round captures focus, dialogs, new visible text and controls`, response.structuredContent.ok === true
+      && response.structuredContent.pageId === b.pageId && response.structuredContent.profileId === b.profileId
+      && diff.newText.includes("Shadow field filled") && diff.newText.includes("Round complete")
+      && diff.newElements.some((item: any) => item.name === "Review result" && item.frame === "main/1/1")
+      && diff.focus.from === null && diff.focus.to.name === "Nested clicked" && diff.dialogs.from.length === 0 && diff.dialogs.to.includes("Round result")
+      && diff.dialogEvents.some((event: any) => event.type === "alert" && event.message === "Round receipt") && !JSON.stringify(snapshot).includes("private fixture value"));
+    const image = response.content.find((part: any) => part.type === "image");
+    const bytes = Buffer.from(screenshot.data, "base64"), { width, height } = await new Bun.Image(bytes).metadata();
+    check(`${engine}: public MCP returns a decodable low-resolution JPEG and matching native image`, image?.mimeType === "image/jpeg"
+      && image.data === screenshot.data && screenshot.mimeType === image.mimeType && bytes.length > 100 && bytes.readUInt16BE(0) === 0xffd8
+      && width > 0 && height > 0 && width <= 800 && height <= 600 && !response.content[0].text.includes(screenshot.data));
+    const imageFile = `${engine}-round.jpg`;
+    writeFileSync(join(root, imageFile), bytes);
+    evidence.round = { steps: ["fill", "click", "waitFor", "snapshot"], navigation: start.diff.url, diff, screenshot: { file: imageFile, bytes: bytes.length, width, height } };
+    const reviewRef = snapshot.elements.find((item: any) => item.name === "Review result").ref;
+    const focused = await developer("action", { ...b, ref: reviewRef, action: "focus" });
+    check(`${engine}: round snapshots expire old refs and work in ordinary devtools actions`, await stale(buttonRef) && focused.actionCompleted);
+    const closedTab = await client.callTool({ name: "browser_tabs", arguments: { profileId: b.profileId, action: "close" } });
+    assert.ok(!closedTab.isError, JSON.stringify(closedTab.content));
+    const regular = await client.callTool({ name: "browser_snapshot", arguments: { profileId: b.profileId } });
+    check(`${engine}: ordinary MCP can snapshot the tab after the round dismissed its native alert`, !regular.isError && JSON.stringify(regular.content).includes("Review result"));
+    await navigateRefs("/");
     const pluginHits = proxyHits.length;
     const [pluginA, pluginB] = await Promise.all([call("plugin_vela_check_inspect", { profileId: a.profileId, marker: "a" }), call("plugin_vela_check_inspect", { profileId: b.profileId, marker: "b" })]);
     const pluginAgain = await call("plugin_vela_check_inspect", { profileId: a.profileId, marker: "a" });
@@ -300,7 +414,20 @@ try {
     await developer("storage_edit", { ...a, storage: "cookies", action: "remove", name: "private_cookie" });
     const removed = await developer("storage", a);
     check(`${engine}: storage remove and clear take effect`, removed.localStorage.value.privateValue === undefined && !removed.cookies.some((cookie: any) => cookie.name === "private_cookie"));
-    for (const profile of profiles) { await call("vela_browser_close", { profileId: profile.id }); }
+    const paths = profiles.map(profile => launcher.userDataDir(profile.id));
+    check(`${engine}: both profiles have distinct on-disk browser data`, paths[0] !== paths[1] && paths.every(path => existsSync(path)));
+    for (const [i, profile] of profiles.entries()) {
+      const profileId = profile.id;
+      const closed = await call("vela_browser_close", { profileId }), closedAgain = await call("vela_browser_close", { profileId });
+      evidence.lifecycle.closed.push(closed, closedAgain);
+      check(`${engine}/${i}: both close receipts confirm teardown before deletion`, [closed, closedAgain].every(r => r.ok === true && r.profileId === profileId && r.closed === true)
+        && store.getLaunch(profileId) === null && existsSync(paths[i]!));
+      const deleted = await call("vela_profile_delete", { profileId }), deletedAgain = await call("vela_profile_delete", { profileId });
+      evidence.lifecycle.deleted.push(deleted, deletedAgain);
+      check(`${engine}/${i}: delete confirms physical absence and is safe to repeat`, deleted.ok === true && deleted.profileId === profileId && deleted.deleted === true
+        && deletedAgain.ok === true && deletedAgain.profileId === profileId && deletedAgain.deleted === false && !existsSync(paths[i]!) && !store.getProfile(profileId)
+        && (i > 0 || existsSync(paths[1]!)));
+    }
   }
 } catch (error) {
   report.fatal = error instanceof Error ? error.stack : String(error); console.error(report.fatal); process.exitCode = 1;
