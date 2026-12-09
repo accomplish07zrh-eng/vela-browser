@@ -45,6 +45,14 @@ const fixture = createServer((request, response) => { void (async () => {
   if (url.pathname === "/worker.js") { response.writeHead(200, { "content-type": "text/javascript" }); response.end("globalThis.workerMarker = 'worker'; console.warn('worker-ready'); setInterval(() => {}, 60000);"); return; }
   response.setHeader("content-type", "text/html; charset=utf-8");
   if (url.pathname === "/frame") { response.end("<!doctype html><p id=frame>iframe fixture</p>"); return; }
+  if (url.pathname === "/control-budget") {
+    response.end(`<!doctype html><main>
+      <button onclick="document.getElementById('extra').hidden = false">Reveal overflow</button>
+      <button hidden id="extra">Overflow control</button>
+      <h2>Later heading</h2><section role="status">Inventory indexed</section>
+      <h2 aria-hidden="true">Hidden heading</h2></main>`);
+    return;
+  }
   if (url.pathname === "/refs" || url.pathname === "/round") {
     response.end(`<!doctype html><div id=host></div><button id=original>Replaceable</button>
       <button onclick="let node = document.querySelector('#original'); node.replaceWith(node.cloneNode(true))">Replace</button>
@@ -314,6 +322,22 @@ try {
     assert.ok(!closedTab.isError, JSON.stringify(closedTab.content));
     const regular = await client.callTool({ name: "browser_snapshot", arguments: { profileId: b.profileId } });
     check(`${engine}: ordinary MCP can snapshot the tab after the round dismissed its native alert`, !regular.isError && JSON.stringify(regular.content).includes("Review result"));
+    await navigateRefs("/control-budget");
+    const budget = { ...b, selector: "main", limit: 1 };
+    const atLimit = await developer("observe", budget);
+    check(`${engine}: a hidden control beyond the observation limit leaves truncation false`,
+      atLimit.controls.length === 1 && atLimit.truncated === false);
+    const reveal = await developer("action", { ...b, action: "click", anchor: atLimit.controls[0].anchor, verify: { text: "Overflow control" } });
+    check(`${engine}: the original observation anchor still reaches its element`, reveal.verification.passed);
+    const expectedNotices = [{ role: "heading", text: "Later heading" }, { role: "status", text: "Inventory indexed" }];
+    const overBudget = await developer("observe", budget);
+    const compactBudget = await developer("observe", { ...budget, compact: true });
+    check(`${engine}: portable and compact observations keep visible notices after truncation`,
+      [overBudget, compactBudget].every(observation => observation.truncated === true
+        && observation.controls.length === 1 && observation.controls[0].name === "Reveal overflow"
+        && JSON.stringify(observation.notices) === JSON.stringify(expectedNotices)));
+    const focusRetained = await developer("action", { ...b, action: "focus", ref: compactBudget.controls[0].ref });
+    check(`${engine}: the retained compact reference still reaches its element`, focusRetained.actionCompleted);
     await navigateRefs("/");
     const pluginHits = proxyHits.length;
     const [pluginA, pluginB] = await Promise.all([call("plugin_vela_check_inspect", { profileId: a.profileId, marker: "a" }), call("plugin_vela_check_inspect", { profileId: b.profileId, marker: "b" })]);

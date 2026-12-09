@@ -43,14 +43,14 @@ function observeElements(root, limit, readIdentity, visible, nodes) {
     for (let node = scope.nodeType === 1 ? scope : walker.nextNode(); node; node = walker.nextNode()) {
       if (++visited > 8000 || (truncated && notices.length === 8)) { truncated = true; break scan; }
       if (node.shadowRoot) roots.push(node.shadowRoot);
-      if (!node.matches(observedSelector) || !visible(node)) continue;
-      if (node.matches(noticeSelector)) {
-        if (notices.length < 8) {
-          const text = short(node.getAttribute("aria-label") || textWithoutValues(node));
-          if (text) notices.push({ role: node.getAttribute("role") || (node.localName === "dialog" ? "dialog" : "heading"), text });
-        }
+      // Once a visible control confirms truncation, only notices can still add to the result.
+      const selector = truncated ? noticeSelector : observedSelector;
+      if (!node.matches(selector) || !visible(node)) continue;
+      if (notices.length < 8 && node.matches(noticeSelector)) {
+        const text = short(node.getAttribute("aria-label") || textWithoutValues(node));
+        if (text) notices.push({ role: node.getAttribute("role") || (node.localName === "dialog" ? "dialog" : "heading"), text });
       }
-      if (!node.matches(controlSelector)) continue;
+      if (truncated || !node.matches(controlSelector)) continue;
       if (controls.length >= limit) { truncated = true; continue; }
       const { tag, type, name, testId, label, formLabel, formName } = readIdentity(node);
       const explicitRole = node.getAttribute("role")?.split(/\s+/).find(role => roles.includes(role));

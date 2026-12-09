@@ -33,6 +33,11 @@ const fixture = `<!doctype html><meta charset="utf-8"><h1>Fixture</h1><div id="h
     };
     document.querySelector('#reload').onclick = () => document.querySelector('iframe').src = '/outer?reloaded';
   </script>`;
+const controlBudget = `<!doctype html><meta charset="utf-8">
+  <button onclick="document.getElementById('extra').hidden = false">Reveal overflow</button>
+  ${'<article><button>Row action</button></article>'.repeat(79)}
+  <button id="extra" hidden>Overflow control</button>
+  <dialog open aria-label="Inventory notice"><p>Current inventory</p></dialog>`;
 const outer = `<!doctype html><iframe src="/inner" width="425" height="175"></iframe>`;
 const inner = `<!doctype html><div id="slot"></div><script>
   const shadow = document.querySelector('#slot').attachShadow({mode:'open'});
@@ -103,7 +108,7 @@ async function setup(t) {
       void gate.promise.then(() => res.end("open"));
       return;
     }
-    const body = { "/gated-click": gatedClick, "/gated-click?disabled": gatedClick, "/fixture": fixture, "/outer": outer, "/outer?reloaded": outer + "<p>Child reloaded</p>", "/inner": inner }[req.url];
+    const body = { "/gated-click": gatedClick, "/gated-click?disabled": gatedClick, "/fixture": fixture, "/control-budget": controlBudget, "/outer": outer, "/outer?reloaded": outer + "<p>Child reloaded</p>", "/inner": inner }[req.url];
     res.writeHead(body ? 200 : 204, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
     res.end(body);
   });
@@ -215,6 +220,20 @@ test("batches use real shadow and nested frame refs, return evidence, and never 
   await client.call("run", id, { steps: [click(refOf(reloaded, "Reload child")), waitFor("Child reloaded")] });
   assert.equal((await client.send("run", id, { steps: [click(beforeChildReload)] })).error.code, "stale_ref");
   assert.equal(hits(), 1);
+});
+
+test("headless rounds confirm control overflow and keep later dialogs", chromiumTest, async t => {
+  const { origin, worker } = await setup(t), client = worker(), id = randomUUID();
+  await opened(client, id);
+  const before = await client.call("run", id, { steps: [goto(`${origin}/control-budget`), sample] });
+  assert.equal(before.snapshot.elements.length, 80);
+  assert.equal(before.snapshot.truncated, false);
+  const ref = refOf(before.snapshot, "Reveal overflow");
+  const after = await client.call("run", id, { steps: [click(ref), waitFor("Overflow control"), sample] });
+  assert.equal(after.snapshot.elements.length, 80);
+  assert.equal(after.snapshot.truncated, true);
+  assert.deepEqual(after.snapshot.dialogs, ["Inventory notice"]);
+  assert.ok(after.snapshot.elements.every(element => element.name !== "Overflow control"));
 });
 
 for (const [name, disabled, started] of [
