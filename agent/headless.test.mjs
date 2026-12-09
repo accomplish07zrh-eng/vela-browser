@@ -238,8 +238,8 @@ for (const [name, disabled, started] of [
     void reply.catch(() => {});
     await eventually(() => started.test(client.logs()) && /forFunction started/i.test(peer.logs()));
     const exited = client.exit();
-    // Release the page even if a broken worker keeps running after the pipe closes.
-    const closedBeforeGate = await Promise.race([exited.then(() => true), delay(2000, false, { ref: false })]);
+    // Chromium can take a few seconds to exit after the cancellation reply.
+    const closedBeforeGate = await Promise.race([exited.then(() => true), delay(5000, false, { ref: false })]);
     releaseGate();
     await exited;
     assert.equal(hits(), 0);
